@@ -1,0 +1,117 @@
+import type { JsonValue } from "../domain/jsonValue.js";
+import { UNKNOWN_CONTRACT_EXAMPLES } from "./unknownContractExamples.js";
+import { ARTIFACT_COMPARISON_EXAMPLE } from "./artifactComparisonExample.js";
+import { FUNCTION_COMPARISON_EXAMPLE } from "./functionComparisonExample.js";
+import { INVESTIGATION_EXAMPLES } from "./investigationExamples.js";
+
+export const TOOL_EXAMPLE_OVERRIDES: Readonly<
+  Record<string, Readonly<Record<string, JsonValue>>>
+> = {
+  ...UNKNOWN_CONTRACT_EXAMPLES,
+  ...INVESTIGATION_EXAMPLES,
+  goto_address: { address: "0x1000" },
+  procedure_address: { procedure: "main" },
+  procedure_assembly: { procedure: "main" },
+  procedure_callees: { procedure: "main" },
+  procedure_callers: { procedure: "main" },
+  procedure_info: { procedure: "main" },
+  trace_native_values: { procedure: "0x1000" },
+  inspect_native_data_type: { type: "/MyStruct" },
+  define_native_data_types: {
+    declarations: "struct session { int id; struct session *next; };",
+  },
+  inspect_native_instruction: { address: "0x1000" },
+  resolve_native_call_targets: { address: "0x1000" },
+  read_function_instructions: { procedure: "main" },
+  read_bytes: { address: "0x1000", length: 16 },
+  search_bytes: { pattern: "48 8B ?? ?? 89" },
+  search_instructions: { scalar: "0x5a827999" },
+  derive_byte_signature: { address: "0x1000" },
+  address_to_file_offset: { address: "0x1000" },
+  procedure_references: { procedure: "main" },
+  procedure_pseudo_code: { procedure: "main" },
+  resolve_containing_procedure: { address: "0x1000" },
+  search_procedures: { pattern: "main" },
+  search_strings: { pattern: "authorization failed" },
+  set_address_name: { address: "0x1000", name: "entry" },
+  set_addresses_names: { names: { "0x1000": "entry" } },
+  set_bookmark: { address: "0x1000" },
+  set_comment: { address: "0x1000", comment: "validated entry point" },
+  set_inline_comment: { address: "0x1000", comment: "calls parser" },
+  unset_bookmark: { address: "0x1000" },
+  batch_decompile: { addresses: ["0x1000"] },
+  get_call_graph: { address: "0x1000" },
+  find_xrefs_to_name: { name: "malloc" },
+  analyze_function: { procedure: "main" },
+  annotate_native_function: {
+    procedure: "0x10100",
+    name: "entry",
+    comment: "Analyst observation",
+  },
+  analyze_swift_types: { category: "classes", pattern: "Account" },
+  inspect_native_api: { procedure: "main" },
+  inspect_procedure_hardware_instructions: {
+    procedure: "Reset_Handler",
+    hardware_architecture: "arm",
+  },
+  trace_feature: { query: "license" },
+  trace_call_path: { start: "0x1000", goal: "0x1100" },
+  trace_native_ui_action: { action: "buildTapped:" },
+  decompile_all: { output_directory: "/tmp/decompile-out" },
+  open_binary: { path: "/tmp/fixture" },
+  open_bundle_resources: { path: "/tmp/Fixture.app" },
+  export_evidence_bundle: { path: "/tmp/evidence.json" },
+  get_evidence_bundle: {
+    detail: "summary",
+    filters: { operation: "analyze_function", procedure_address: "0x1000" },
+  },
+  inspect_address_context: { address: "0x1000" },
+  import_evidence_bundle: { path: "/tmp/evidence.json" },
+  capture_process_scenario: {
+    executable: "/usr/bin/true",
+    working_directory: "/tmp",
+    timeout_ms: 30_000,
+    finalization_ms: 1_500,
+  },
+  compare_artifacts: {
+    left: ARTIFACT_COMPARISON_EXAMPLE.left,
+    right: ARTIFACT_COMPARISON_EXAMPLE.right,
+  },
+  cluster_artifacts: {
+    members: [
+      {
+        label: "left",
+        evidence: {
+          kind: "retained-evidence",
+          evidence_id: ARTIFACT_COMPARISON_EXAMPLE.left.evidence_id,
+        },
+      },
+      {
+        label: "left-repeat",
+        evidence: {
+          kind: "retained-evidence",
+          evidence_id: ARTIFACT_COMPARISON_EXAMPLE.left.evidence_id,
+        },
+      },
+      {
+        label: "right",
+        evidence: {
+          kind: "retained-evidence",
+          evidence_id: ARTIFACT_COMPARISON_EXAMPLE.right.evidence_id,
+        },
+      },
+    ],
+  },
+  match_native_functions: {
+    left: { kind: "retained-evidence", evidence_id: `ev_${"1".repeat(64)}` },
+    right: { kind: "retained-evidence", evidence_id: `ev_${"2".repeat(64)}` },
+  },
+  compare_functions: {
+    left: FUNCTION_COMPARISON_EXAMPLE.left,
+    right: FUNCTION_COMPARISON_EXAMPLE.right,
+  },
+  compare_bundles: {
+    left_bundle_path: "/tmp/left-evidence.json",
+    right_bundle_path: "/tmp/right-evidence.json",
+  },
+};
