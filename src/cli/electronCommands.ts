@@ -1,0 +1,284 @@
+import { cliOutcomeFromResult, cliFailureOutcome } from "../cliLogging.js";
+import { registerContractDocumentCommand } from "./contractDocumentCommand.js";
+
+import type { CliInstance } from "./types.js";
+import { z } from "zod";
+
+import { ELECTRON_TOOL_CONTRACTS } from "../contracts/javascript/electronToolContracts.js";
+import { contractNamed } from "./contractCliDescription.js";
+import {
+  admittedContractInput,
+  registerContractCommand,
+  type ContractCommandContext,
+} from "./contractCommand.js";
+import { inspectWithService } from "./contractCommandRunners.js";
+import type { AnalysisError } from "../domain/analysisErrorBase.js";
+import type { Evidence } from "../domain/evidence.js";
+import type { Result } from "../domain/result.js";
+import type { Logger } from "pino";
+
+import { ELECTRON_FUSE_PROVIDER_IDENTITY } from "../electron/ElectronFuseProviderIdentity.js";
+
+import { finishAnalysisCommand } from "./finishAnalysisCommand.js";
+import type { ElectronActiveObservationPort } from "../ports/javascript/ElectronActiveObservationPort.js";
+import {
+  evidenceBundleOption,
+  runEvidenceInputCommand,
+} from "./evidenceInputCommand.js";
+
+export const registerElectronCommands = (
+  cli: CliInstance,
+  logger: Logger,
+  environment: Readonly<Record<string, string | undefined>>,
+  options: {
+    readonly createActiveProvider?: (
+      environment: Readonly<Record<string, string | undefined>>,
+    ) => ElectronActiveObservationPort;
+  } = {},
+): void => {
+  registerElectronObservationCommands(cli, logger, environment);
+  registerElectronFuseCommand(cli, logger);
+  registerElectronActiveCommand(cli, logger, environment, options);
+};
+
+const registerElectronFuseCommand = (cli: CliInstance, logger: Logger): void =>
+  registerContractCommand(
+    cli,
+    logger,
+    contractNamed(ELECTRON_TOOL_CONTRACTS, "inspect_electron_fuses"),
+    {
+      description:
+        "Inspect packaged Electron fuse bytes without launching the application",
+      positionals: ["path"],
+      callerPaths: ["path"],
+      fields: {
+        path: {
+          description:
+            "Local Electron .app, Electron Framework binary, PE executable, or ELF executable",
+        },
+        max_file_bytes: {
+          description:
+            "Maximum regular-file bytes admitted for reading (default 1 GiB, up to 4 GiB)",
+        },
+        max_sentinels_per_slice: {
+          description:
+            "Maximum Electron fuse sentinels kept per slice (default 32, up to 4096)",
+        },
+        max_fuses: {
+          description:
+            "Maximum decoded fuse entries kept across all slices (default 65536, up to 262144)",
+        },
+      },
+    },
+    inspectWithService(
+      async () =>
+        (
+          await import("../composition/electronFuses.js")
+        ).createElectronFuseService(),
+      ELECTRON_FUSE_PROVIDER_IDENTITY.id,
+    ),
+  );
+
+const registerElectronActiveCommand = (
+  cli: CliInstance,
+  logger: Logger,
+  environment: Readonly<Record<string, string | undefined>>,
+  options: {
+    readonly createActiveProvider?: (
+      environment: Readonly<Record<string, string | undefined>>,
+    ) => ElectronActiveObservationPort;
+  },
+): void => {
+  registerContractDocumentCommand(
+    cli,
+    logger,
+    contractNamed(ELECTRON_TOOL_CONTRACTS, "capture_electron_scenario"),
+    {
+      description: "Run one owned Electron scenario with cancellable actions",
+      document: "Inline JSON or a JSON file matching capture_electron_scenario",
+      callerPaths: [
+        ["executable_path"],
+        ["application_path"],
+        ["application_root"],
+      ],
+    },
+    async (_document, context) => {
+      const { signal, operation } = context;
+      const parsed = admittedContractInput(context);
+      if (!parsed.ok)
+        return cliFailureOutcome(parsed.error, "Electron analysis failed");
+      const { captureElectronScenario } =
+        await import("../application/javascript/ElectronActiveObservationService.js");
+      const provider =
+        options.createActiveProvider === undefined
+          ? await import("../composition/electronScenario.js").then(
+              ({ createElectronScenarioProvider }) =>
+                createElectronScenarioProvider(environment),
+            )
+          : options.createActiveProvider(environment);
+      const result = await finishAnalysisCommand(
+        () => captureElectronScenario(provider, parsed.value, { signal }),
+        {
+          close: async () => {
+            await provider.close?.();
+          },
+        },
+        provider.identity().id,
+        operation,
+        signal,
+      );
+      return cliOutcomeFromResult(result, "Electron analysis failed");
+    },
+  );
+};
+
+export const registerJavaScriptRuntimeReconciliationCommand = (
+  cli: CliInstance,
+  logger: Logger,
+): void =>
+  registerContractDocumentCommand(
+    cli,
+    logger,
+    contractNamed(ELECTRON_TOOL_CONTRACTS, "reconcile_javascript_runtime"),
+    {
+      description:
+        "Reconcile static application and passive runtime Evidence JSON",
+      document:
+        "Inline JSON or a JSON file path matching reconcile_javascript_runtime",
+      cliOptions: { evidenceBundle: evidenceBundleOption },
+    },
+    async (document, { signal, operation, frame, cliOptions }) => {
+      const { reconcileJavaScriptRuntimeEvidence } =
+        await import("../application/javascript/JavaScriptRuntimeReconciliationService.js");
+      const result = await runEvidenceInputCommand(
+        document,
+        { operation, signal, frame, cliOptions },
+        async (lookup) => {
+          const reconciled = reconcileJavaScriptRuntimeEvidence(
+            document,
+            lookup,
+            { signal },
+          );
+          return reconciled.ok
+            ? { ok: true, value: reconciled.value.evidence }
+            : reconciled;
+        },
+      );
+      return cliOutcomeFromResult(result, "Application workflow failed");
+    },
+  );
+
+const registerElectronObservationCommands = (
+  cli: CliInstance,
+  logger: Logger,
+  environment: Readonly<Record<string, string | undefined>>,
+): void => {
+  registerElectronTargetList(cli, logger, environment);
+  registerElectronPageInspection(cli, logger, environment);
+};
+
+const registerElectronTargetList = (
+  cli: CliInstance,
+  logger: Logger,
+  environment: Readonly<Record<string, string | undefined>>,
+): void => {
+  const contract = contractNamed(
+    ELECTRON_TOOL_CONTRACTS,
+    "list_electron_targets",
+  );
+  registerContractCommand(
+    cli as CliInstance,
+    logger,
+    contract,
+    {
+      description:
+        "List local file pages exposed by the selected Electron CDP endpoint",
+      positionals: ["cdp_endpoint"],
+      fields: { cdp_endpoint: electronEndpoint },
+    },
+    observeElectron(environment, contract, async (provider, input, signal) => {
+      const { listElectronTargets } =
+        await import("../application/javascript/ElectronObservationService.js");
+      return listElectronTargets(provider, input, { signal });
+    }),
+  );
+};
+
+const registerElectronPageInspection = (
+  cli: CliInstance,
+  logger: Logger,
+  environment: Readonly<Record<string, string | undefined>>,
+): void => {
+  const contract = contractNamed(
+    ELECTRON_TOOL_CONTRACTS,
+    "inspect_electron_page",
+  );
+  registerContractCommand(
+    cli as CliInstance,
+    logger,
+    contract,
+    {
+      description: "Passively inspect one Electron file page",
+      positionals: ["cdp_endpoint", "target_id"],
+      fields: {
+        cdp_endpoint: electronEndpoint,
+        target_id: { description: "Target ID from list-electron-targets" },
+        observation_ms: {
+          description: "Observation duration in milliseconds",
+        },
+        include_script_sources: {
+          description: "Include JavaScript source text",
+        },
+      },
+    },
+    observeElectron(environment, contract, async (provider, input, signal) => {
+      const { inspectElectronPage } =
+        await import("../application/javascript/ElectronObservationService.js");
+      return inspectElectronPage(provider, input, { signal });
+    }),
+  );
+};
+
+const electronEndpoint = {
+  name: "endpoint",
+  description: "Literal-loopback Electron CDP endpoint",
+};
+
+const observeElectron =
+  <Schema extends z.ZodType>(
+    environment: Readonly<Record<string, string | undefined>>,
+    contract: { readonly name: string; readonly inputSchema: Schema },
+    run: (
+      provider: Awaited<
+        ReturnType<typeof createCliElectronObservationProvider>
+      >,
+      input: z.output<Schema>,
+      signal: AbortSignal,
+    ) => Promise<Result<Evidence, AnalysisError>>,
+  ) =>
+  async (_input: unknown, context: ContractCommandContext) => {
+    const admitted = admittedContractInput(context);
+    if (!admitted.ok)
+      return cliFailureOutcome(admitted.error, "Electron analysis failed");
+    const input = admitted.value as z.output<Schema>;
+    const provider = await createCliElectronObservationProvider(environment);
+    return finishAnalysisCommand(
+      () => run(provider, input, context.signal),
+      {
+        close: async () => {
+          await provider.close?.();
+        },
+      },
+      provider.identity().id,
+      contract.name,
+      context.signal,
+    ).then(cliOutcomeFromResult);
+  };
+
+const createCliElectronObservationProvider = async (
+  environment: Readonly<Record<string, string | undefined>>,
+) => {
+  const { createElectronObservationProvider } =
+    await import("../composition/electronObservation.js");
+  return createElectronObservationProvider(environment);
+};
