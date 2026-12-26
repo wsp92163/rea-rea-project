@@ -1,0 +1,1419 @@
+import { HOST_PLATFORM } from "../platform/HostPlatform.js";
+import {
+  JsonLineBridgeReader,
+  type JsonLineBridgeFailure,
+} from "../process/JsonLineBridgeReader.js";
+import { analysisSettingLimit } from "../domain/analysisSettingDefinitions.js";
+import { randomBytes, randomUUID } from "node:crypto";
+import { access } from "node:fs/promises";
+import type { Socket } from "node:net";
+import {
+  attachLocalSocket,
+  type AttachedLocalSocket,
+} from "../process/LocalSocketConnection.js";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import writeFileAtomic from "write-file-atomic";
+
+import {
+  analysisErrorWithCloseRejection,
+  analysisErrorWithCloseRejections,
+  withInheritedCleanupOwnership,
+} from "../domain/analysisErrorCleanup.js";
+import { analysisClientFailureContext } from "../providers/AnalysisClientFailure.js";
+import {
+  AnalysisCapabilityUnavailableError,
+  OwnerCancellation,
+  isAborted,
+} from "../domain/analysisErrorCore.js";
+import {
+  hopperReplySchemas,
+  parseHopperReply,
+  type HopperBridgeReplyContracts,
+  type ValueKeepingContracts,
+  type HopperContractReply,
+  type HopperReplyContracts,
+  parseHopperServerInfo,
+  type HopperServerInfo,
+} from "./HopperReplyContracts.js";
+import {
+  hopperAppleEventsAuthorizationRejection,
+  hopperCancelledBySignal,
+  HopperCancelledError,
+  type HopperError,
+  type HopperLauncherOutcome,
+  HopperProcessError,
+  HopperProtocolError,
+  HopperRemoteError,
+  HopperStartError,
+  HopperTimeoutError,
+} from "./HopperErrors.js";
+import type { AnalysisError } from "../domain/analysisErrorBase.js";
+import { readRuntimeSetting } from "../config/runtimeAnalysisSettings.js";
+import {
+  hopperStartupFailure,
+  type HopperStartupFailureDiagnostic,
+} from "./HopperStartupFailure.js";
+import {
+  providerRetryAction,
+  sharedProviderFailureStage,
+  type ProviderOperationHealth,
+  type ProviderOperationRequest,
+} from "../domain/providerOperationHealth.js";
+import { err, ok, type Result } from "../domain/result.js";
+import { ProviderCleanupError } from "../domain/providerCleanupError.js";
+import type { JsonValue } from "../domain/jsonValue.js";
+import { jsonValueByteLength } from "../domain/jsonValueByteLength.js";
+import type { ProgressReporter } from "../ports/ProgressReporter.js";
+import { silentLogger } from "../logger.js";
+import type { Logger } from "pino";
+import { PrivateRuntimeRoot } from "../process/PrivateRuntimeRoot.js";
+import {
+  ProviderStartupDeadline,
+  waitForAbortableDelay,
+} from "../process/ProviderDeadline.js";
+import { redactExplicitOutput } from "../domain/explicitSensitiveValues.js";
+import { ProviderRunLineage } from "../process/ProviderRunLineage.js";
+import { bridgeReplyFailure } from "../providers/bridgeReplyFailure.js";
+import { BridgeStartupCoordinator } from "../providers/BridgeStartupCoordinator.js";
+import {
+  type ProviderProcessDiagnostic,
+  ProviderProcessSupervisor,
+} from "../process/ProviderProcess.js";
+import { observeProcessStartIdentity } from "../process/ProcessOwnershipObservation.js";
+import { retainArtifactCommandCleanup } from "../providers/OwnedCommandCleanup.js";
+import { ArtifactResourceScope } from "../resources/index.js";
+import type { BridgeLaunch, BridgeLauncher } from "./BridgeLauncher.js";
+import { hopperOperationStage } from "./HopperOperationStage.js";
+import type { HopperDiagnostic } from "./HopperDiagnostics.js";
+import {
+  cleanupHopperSession,
+  confirmExternalApplicationExit,
+  HopperCleanupRetry,
+  type HopperOwnedResources,
+} from "./HopperCleanup.js";
+import { HOPPER_SHUTDOWN_TIMEOUT_MS } from "./HopperSessionValues.js";
+import { connectHopperSocketOnce } from "./HopperSocketConnection.js";
+import {
+  hopperLauncherFailureDiagnostic,
+  hopperLauncherReportedApplicationNotFound,
+  nativeHopperLaunchWasDenied,
+} from "./HopperProcessDiagnostic.js";
+import { DEFAULT_HOPPER_STARTUP_TIMEOUT_MS } from "../domain/analysisResourceLimits.js";
+import {
+  admitBridgeRequestLimit,
+  bridgeRequestLimitMismatchError,
+  bridgeRequestOversizeError,
+  DEFAULT_BRIDGE_MAX_REQUEST,
+  type BridgeMaxRequestBytes,
+} from "../config/bridgeMaxRequestBytes.js";
+import {
+  admitBridgeReplyLimit,
+  DEFAULT_BRIDGE_MAX_REPLY,
+  type BridgeMaxReplyBytes,
+} from "../config/bridgeMaxReplyBytes.js";
+import type { BridgeRequestActivity } from "../providers/BridgeRequestActivity.js";
+import {
+  HopperRequestQueue,
+  type HopperRequestFailure,
+} from "./HopperRequestQueue.js";
+import {
+  type HopperBridgeEvent,
+  type HopperBridgeMessage,
+  hopperReplyEnvelope,
+  responseResult,
+} from "./protocol.js";
+import { errorMessage } from "../kernel/errorMessage.js";
+
+const HOPPER_PROCESS_DIAGNOSTIC_BYTES = 8 * 1024 * 1024;
+
+const SESSION_ROOT = HOST_PLATFORM.platform === "darwin" ? "/tmp" : tmpdir();
+
+export interface HopperClientOptions<
+  Contracts extends HopperReplyContracts = HopperBridgeReplyContracts,
+> {
+  readonly launcher: BridgeLauncher;
+  readonly replyContracts?: Contracts & ValueKeepingContracts<Contracts>;
+  readonly runId?: string;
+  readonly startupTimeoutMs?: number;
+  readonly readStartupTimeoutMs?: () => number;
+  readonly readStartupTimeoutSource?: () =>
+    | "default"
+    | "setting"
+    | "runtime"
+    | undefined;
+  readonly bridgeMaxRequestBytes?: BridgeMaxRequestBytes;
+  readonly bridgeMaxReplyBytes?: BridgeMaxReplyBytes;
+  readonly onDiagnostic?: (event: HopperDiagnostic) => void;
+  readonly logger?: Logger;
+}
+
+interface HopperSessionLimits {
+  readonly requestLimit: BridgeMaxRequestBytes;
+  readonly replyLimit: BridgeMaxReplyBytes;
+}
+
+type HopperStartupResult = Result<HopperServerInfo, AnalysisError>;
+type HopperStartupOutcome =
+  | { readonly kind: "interrupted" }
+  | {
+      readonly kind: "launcher-exit";
+      readonly exitCode: number | null;
+      readonly ownsProviderLifetime: boolean;
+    };
+
+type HopperClientCloseOptions = {
+  readonly progress?: ProgressReporter;
+  readonly retainDocument?: boolean;
+};
+
+export class HopperClient<
+  Contracts extends HopperReplyContracts = HopperBridgeReplyContracts,
+> {
+  readonly #options: Required<
+    Pick<HopperClientOptions, "startupTimeoutMs" | "bridgeMaxRequestBytes">
+  > &
+    HopperClientOptions<Contracts>;
+  readonly #contracts: Contracts & ValueKeepingContracts<Contracts>;
+  readonly #requests: HopperRequestQueue;
+  readonly #responses: JsonLineBridgeReader<
+    HopperBridgeMessage,
+    HopperRemoteError
+  >;
+  readonly #logger: Logger;
+  #transport: AttachedLocalSocket | undefined;
+  readonly #resources: HopperOwnedResources = {
+    launch: undefined,
+    processSupervisor: undefined,
+    runtimeRoot: undefined,
+    shutdownConfirmed: false,
+    externalApplication: undefined,
+    inspections: new ArtifactResourceScope(),
+  };
+  #token: string | undefined;
+  #replyLimit: BridgeMaxReplyBytes = DEFAULT_BRIDGE_MAX_REPLY;
+  #sessionLimits: HopperSessionLimits | undefined;
+  readonly #lineage = new ProviderRunLineage();
+  #nextId = 1;
+  #closing = false;
+  #launcherExitCode: number | null | undefined;
+  #launcherFailureDiagnostic: HopperStartupFailureDiagnostic | undefined;
+  #startupOutcome: HopperStartupOutcome | undefined;
+  #startupSignal: AbortSignal | undefined;
+  #operationFailure: OperationFailureRecord | undefined;
+  #startupFailureResult: AnalysisError | undefined;
+  #runId: string | undefined;
+  readonly #startup = new BridgeStartupCoordinator<
+    HopperServerInfo,
+    AnalysisError,
+    Result<null, AnalysisError>
+  >({
+    runStartup: (signal) => this.#start(signal),
+    cancelWait: (signal, aborted) =>
+      aborted === undefined
+        ? hopperCancelledBySignal(signal)
+        : new HopperCancelledError(aborted.carried),
+    blocksRestart: (failure) => failure.cleanupIncomplete,
+    retainBlockedAttempt: false,
+    onStartupFailure: (failure) => {
+      this.#rememberStartupFailure(failure);
+    },
+    onStartupRejection: (cause) => {
+      this.#logger.debug(
+        { error: errorMessage(cause) },
+        "Hopper startup promise rejected during bookkeeping",
+      );
+    },
+    afterClose: (closed) =>
+      closed.ok ? { kind: "retry" } : { kind: "return", result: closed },
+  });
+  readonly #sessionCleanup = new HopperCleanupRetry();
+  readonly #launcherCleanup = new HopperCleanupRetry();
+  readonly #onSocketError = (): void => {
+    const error = new HopperProcessError(null, {
+      providerState: "unreachable",
+    });
+    this.#failAll(error);
+    this.#rememberProcessFailure(error, []);
+  };
+  readonly #onSocketClose = (): void => {
+    if (this.#closing) {
+      this.#failAll(
+        new HopperProcessError(null, { providerState: "unreachable" }),
+      );
+      return;
+    }
+    const launch = this.#resources.launch;
+    if (
+      launch?.providerLifetime === "launcher-process" &&
+      this.#launcherExitCode !== undefined
+    )
+      return;
+    if (launch?.providerLifetime === "launcher-process") {
+      setImmediate(() => {
+        if (this.#closing || this.#launcherExitCode !== undefined) return;
+        const exitCode = launch.process.exitCode ?? null;
+        const error = new HopperProcessError(exitCode, {
+          diagnostic: this.#launcherFailureDiagnostic,
+          providerState: exitCode !== null ? "exited" : "unreachable",
+        });
+        this.#failAll(error);
+        this.#rememberProcessFailure(error, []);
+      });
+      return;
+    }
+    const error = new HopperProcessError(null, {
+      providerState: "unreachable",
+    });
+    this.#failAll(error);
+    this.#rememberProcessFailure(error, []);
+  };
+
+  constructor(options: HopperClientOptions<Contracts>) {
+    this.#logger = options.logger ?? silentLogger;
+    this.#contracts =
+      options.replyContracts ??
+      (hopperReplySchemas as unknown as Contracts &
+        ValueKeepingContracts<Contracts>);
+    this.#options = {
+      ...options,
+      startupTimeoutMs:
+        options.startupTimeoutMs ?? DEFAULT_HOPPER_STARTUP_TIMEOUT_MS,
+      bridgeMaxRequestBytes:
+        options.bridgeMaxRequestBytes ?? DEFAULT_BRIDGE_MAX_REQUEST,
+    };
+    this.#requests = new HopperRequestQueue(
+      ({ id, method, params, requestLimit, replyLimit }, failed) => {
+        const socket = this.#socket;
+        const token = this.#token;
+        if (socket === undefined || socket.destroyed || token === undefined) {
+          failed();
+          return;
+        }
+        const payloadValue = { id, token, method, params };
+        let payload: string;
+        try {
+          payload = JSON.stringify(payloadValue);
+        } catch (cause: unknown) {
+          this.#requests.accept(
+            id,
+            err(
+              new HopperProtocolError("Hopper socket write failed", { cause }),
+            ),
+          );
+          return;
+        }
+        const payloadBytes = Buffer.byteLength(payload);
+        const admitted = requestLimit ?? DEFAULT_BRIDGE_MAX_REQUEST;
+        if (payloadBytes > admitted.maximumBytes) {
+          this.#requests.accept(
+            id,
+            err(
+              bridgeRequestOversizeError(
+                method,
+                admitted,
+                payloadBytes,
+                "Hopper",
+              ),
+            ),
+          );
+          return;
+        }
+        this.#replyLimit = replyLimit ?? DEFAULT_BRIDGE_MAX_REPLY;
+        socket.write(`${payload}\n`, (cause) => {
+          if (cause !== undefined && cause !== null) failed();
+        });
+      },
+    );
+    this.#responses = new JsonLineBridgeReader({
+      envelope: hopperReplyEnvelope,
+      maxReplyBytes: () => this.#replyLimit.maximumBytes,
+      deliver: (message) => this.#acceptBridgeMessage(message),
+      wasSent: (id) => id < this.#nextId && !this.#requests.hasQueued(id),
+      rejectInFlight: (cause) => this.#requests.failActive(cause),
+      fail: (failure) => this.#abortReplyStream(failure),
+    });
+  }
+
+  runtimeLineage() {
+    return this.#lineage.snapshot();
+  }
+
+  requestActivity(): BridgeRequestActivity | null {
+    return this.#requests.activity();
+  }
+
+  operationHealth(): ProviderOperationHealth {
+    if (
+      this.#closing ||
+      this.#startup.activeClose !== undefined ||
+      (!this.#startup.startupSucceeded &&
+        this.#startup.hasStartupAttempt &&
+        this.#operationFailure === undefined)
+    ) {
+      return {
+        state: "busy",
+        stage:
+          this.#closing || this.#startup.activeClose !== undefined
+            ? "connection"
+            : "launch",
+        retryAction: "wait",
+        exitCode: null,
+        requests: [],
+      };
+    }
+    const failure = this.#operationFailure;
+    if (failure !== undefined) {
+      const requests: readonly ProviderOperationRequest[] =
+        failure.requests.map((request) => ({
+          ...request,
+          stage: failure.startupFailure
+            ? "launch"
+            : hopperOperationStage(request.operation),
+        }));
+      return {
+        state: failure.state,
+        stage:
+          requests.length === 0
+            ? failure.startupFailure
+              ? "launch"
+              : "connection"
+            : sharedProviderFailureStage(requests),
+        retryAction: providerRetryAction(failure.state, failure.startupFailure),
+        exitCode: failure.exitCode,
+        requests,
+      };
+    }
+    const activity = this.requestActivity();
+    if (activity !== null) {
+      const stage = hopperOperationStage(activity.operation);
+      return {
+        state: "busy",
+        stage,
+        retryAction: "wait",
+        exitCode: null,
+        requests: [
+          {
+            requestId: activity.requestId,
+            operation: activity.operation,
+            stage,
+          },
+        ],
+      };
+    }
+    return {
+      state: "idle",
+      stage: null,
+      retryAction: null,
+      exitCode: null,
+      requests: [],
+    };
+  }
+
+  isReady(): boolean {
+    return (
+      this.#startup.startupSucceeded &&
+      this.#socket !== undefined &&
+      !this.#socket.destroyed &&
+      !this.#closing &&
+      this.#startup.activeClose === undefined
+    );
+  }
+
+  start(signal?: AbortSignal): Promise<HopperStartupResult> {
+    return this.#startup.start(signal);
+  }
+
+  async #start(
+    signal?: AbortSignal,
+  ): Promise<Result<HopperServerInfo, AnalysisError>> {
+    if (isAborted(signal)) return err(hopperCancelledBySignal(signal));
+    if (
+      this.#socket !== undefined ||
+      this.#resources.launch !== undefined ||
+      this.#resources.runtimeRoot !== undefined ||
+      this.#startupFailureResult?.cleanupIncomplete === true
+    ) {
+      return err(
+        this.#startupFailureResult ??
+          new HopperProtocolError("Hopper client is already started"),
+      );
+    }
+    const startupTimeout = readRuntimeSetting(
+      () =>
+        this.#options.readStartupTimeoutMs?.() ??
+        this.#options.startupTimeoutMs,
+    );
+    if (!startupTimeout.ok) return startupTimeout;
+    const startupTimeoutMs = startupTimeout.value;
+    this.#operationFailure = undefined;
+    this.#startupFailureResult = undefined;
+    this.#resources.shutdownConfirmed = false;
+    this.#resources.externalApplication = undefined;
+    const deadline = new ProviderStartupDeadline(startupTimeoutMs, signal);
+    this.#startupOutcome = undefined;
+    this.#startupSignal = deadline.signal;
+    const onStartupAbort = (): void => {
+      if (this.#startupOutcome === undefined)
+        this.#startupOutcome = { kind: "interrupted" };
+    };
+    deadline.signal.addEventListener("abort", onStartupAbort, { once: true });
+    try {
+      return await deadline.finishStartup(
+        () => this.#startWithin(deadline),
+        async () =>
+          this.#startupFailure(await this.#interruptionFailure(deadline)),
+      );
+    } finally {
+      deadline.signal.removeEventListener("abort", onStartupAbort);
+      if (this.#startupSignal === deadline.signal)
+        this.#startupSignal = undefined;
+      deadline.dispose();
+    }
+  }
+
+  async #startWithin(
+    deadline: ProviderStartupDeadline,
+  ): Promise<Result<HopperServerInfo, AnalysisError>> {
+    const requestLimit = admitBridgeRequestLimit(
+      this.#options.bridgeMaxRequestBytes,
+    );
+    if (!requestLimit.ok) return requestLimit;
+    const replyLimit = admitBridgeReplyLimit(
+      this.#options.bridgeMaxReplyBytes ?? DEFAULT_BRIDGE_MAX_REPLY,
+    );
+    if (!replyLimit.ok) return replyLimit;
+    this.#sessionLimits = {
+      requestLimit: requestLimit.value,
+      replyLimit: replyLimit.value,
+    };
+    try {
+      this.#resources.runtimeRoot = await PrivateRuntimeRoot.create({
+        parent: SESSION_ROOT,
+        prefix: "rea-",
+      });
+    } catch (cause: unknown) {
+      return err(new HopperStartError({ cause }));
+    }
+    if (isAborted(deadline.signal)) {
+      return this.#startupFailure(await this.#startupInterruption(deadline));
+    }
+    const socketPath = join(this.#resources.runtimeRoot.path, "bridge.sock");
+    this.#token = randomBytes(32).toString("hex");
+    this.#lineage.reset();
+    this.#launcherExitCode = undefined;
+    this.#launcherFailureDiagnostic = undefined;
+    const runId = this.#options.runId ?? randomUUID();
+    this.#runId = runId;
+    const launched: Result<
+      BridgeLaunch,
+      HopperStartError | HopperCancelledError | HopperProcessError
+    > = await this.#options.launcher
+      .launch(
+        {
+          directory: this.#resources.runtimeRoot.path,
+          socketPath,
+          token: this.#token,
+          runId,
+        },
+        { signal: deadline.signal },
+      )
+      .catch((cause: unknown) => err(new HopperStartError({ cause })));
+    if (!launched.ok) {
+      return this.#startupFailure(
+        isAborted(deadline.signal)
+          ? await this.#startupInterruption(deadline)
+          : launched.error,
+      );
+    }
+    this.#resources.launch = launched.value;
+    this.#attachLauncher(launched.value);
+    const ownership = launched.value.ownership;
+    if (ownership !== undefined) {
+      try {
+        await writeFileAtomic(
+          join(this.#resources.runtimeRoot.path, "ownership.json"),
+          `${JSON.stringify({
+            run_id: runId,
+            pid: ownership.leaderPid,
+            process_group_id: ownership.processGroupId,
+            parent_pid: process.pid,
+            launcher: launched.value.launcherCommand ?? null,
+            created_at: new Date().toISOString(),
+          })}\n`,
+          { encoding: "utf8", mode: 0o600 },
+        );
+      } catch (cause: unknown) {
+        return this.#startupFailure(new HopperStartError({ cause }));
+      }
+    }
+    const connected = await this.#connect(socketPath, deadline);
+    if (!connected.ok) {
+      return this.#startupFailure(connected.error);
+    }
+    const remainingMs = deadline.remainingMs();
+    if (remainingMs <= 0) {
+      return this.#startupFailure(await this.#interruptionFailure(deadline));
+    }
+    const health = await this.#request(
+      "health",
+      {},
+      {
+        timeoutMs: remainingMs,
+        signal: deadline.signal,
+      },
+    );
+    if (!health.ok) {
+      return this.#startupFailure(
+        isAborted(deadline.signal) || health.error instanceof HopperTimeoutError
+          ? await this.#interruptionFailure(deadline)
+          : health.error,
+      );
+    }
+    const parsed = await this.#authenticateServerInfo(health.value, runId);
+    if (!parsed.ok) return this.#startupFailure(parsed.error);
+    if (
+      parsed.value.maxRequestBytes !==
+      this.#options.bridgeMaxRequestBytes.maximumBytes
+    )
+      return this.#startupFailure(
+        bridgeRequestLimitMismatchError(
+          "hopper_bridge",
+          this.#options.bridgeMaxRequestBytes,
+          parsed.value.maxRequestBytes,
+          "Hopper",
+        ),
+      );
+    try {
+      await this.#lineage.observe(this.#resources.launch);
+    } catch (cause: unknown) {
+      return this.#startupFailure(
+        isAborted(deadline.signal)
+          ? await this.#interruptionFailure(deadline)
+          : new HopperStartError({ cause }),
+      );
+    }
+    if (isAborted(deadline.signal))
+      return this.#startupFailure(await this.#interruptionFailure(deadline));
+    return parsed;
+  }
+
+  async #authenticateServerInfo(
+    value: JsonValue,
+    runId: string,
+  ): Promise<Result<HopperServerInfo, HopperProtocolError>> {
+    const parsed = parseHopperServerInfo(value, runId);
+    if (!parsed.ok) return parsed;
+    if (this.#resources.launch?.providerLifetime === "external-application") {
+      const application = this.#resources.externalApplication;
+      if (
+        application !== undefined &&
+        application.pid !== parsed.value.processId
+      )
+        return err(
+          new HopperProtocolError(
+            "Hopper bridge process changed within the same run",
+          ),
+        );
+      if (application?.identity.state === "readable") return parsed;
+      let identity;
+      try {
+        identity = await observeProcessStartIdentity(parsed.value.processId);
+      } catch (cause: unknown) {
+        retainArtifactCommandCleanup(
+          cause,
+          this.#resources.inspections,
+          "open_binary",
+        );
+        identity = {
+          state: "unavailable" as const,
+          reason:
+            cause instanceof Error
+              ? cause.message
+              : "process identity observation failed",
+        };
+      }
+      this.#resources.externalApplication = {
+        pid: parsed.value.processId,
+        identity: identity ?? {
+          state: "unavailable",
+          reason: "process identity was not returned while Hopper was running",
+        },
+      };
+    }
+    return parsed;
+  }
+
+  async #startupFailure(
+    primary: AnalysisError,
+  ): Promise<Result<never, AnalysisError>> {
+    this.#rememberStartupFailure(primary);
+    this.#releaseTransport();
+    const closed = await this.#cleanup();
+    const failure = closed.ok
+      ? primary
+      : analysisErrorWithCloseRejection(primary, closed.error, "open_binary");
+    this.#startupFailureResult = failure;
+    return err(failure);
+  }
+
+  #rememberStartupFailure(failure: AnalysisError): void {
+    if (failure instanceof HopperProcessError)
+      this.#rememberProcessFailure(failure, []);
+    else if (this.#operationFailure === undefined)
+      this.#operationFailure = {
+        state:
+          failure instanceof HopperTimeoutError ? "not_started" : "unknown",
+        exitCode: null,
+        startupFailure: true,
+        requests: [],
+      };
+  }
+
+  async callTool<M extends keyof Contracts & string>(
+    method: M,
+    arguments_: Readonly<Record<string, JsonValue>> = {},
+    options: {
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+      readonly progress?: ProgressReporter;
+      readonly operation?: string;
+    } = {},
+  ): Promise<Result<HopperContractReply<Contracts, M>, AnalysisError>> {
+    const started = await this.start(options.signal);
+    if (!started.ok) return started;
+    return this.#typedReply(
+      method,
+      options.operation ?? method,
+      await this.#request(method, arguments_, options),
+    );
+  }
+
+  callToolIfReady<M extends keyof Contracts & string>(
+    method: M,
+    arguments_: Readonly<Record<string, JsonValue>> = {},
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<
+    Result<HopperContractReply<Contracts, M>, AnalysisError> | undefined
+  > {
+    if (!this.isReady()) return Promise.resolve(undefined);
+    return this.#request(method, arguments_, options).then((result) =>
+      this.#typedReply(method, method, result),
+    );
+  }
+
+  #typedReply<M extends keyof Contracts & string>(
+    method: M,
+    operation: string,
+    result: Result<JsonValue, AnalysisError>,
+  ): Result<HopperContractReply<Contracts, M>, AnalysisError> {
+    const normalized = this.#normalizeToolResult(method, result);
+    if (!normalized.ok) return normalized;
+    if (this.#contracts[method] === undefined)
+      return err(
+        new AnalysisCapabilityUnavailableError(
+          "hopper",
+          operation,
+          `No reply contract is installed for the Hopper bridge method ${method}; its reply was not read.`,
+        ),
+      );
+    return parseHopperReply<Contracts, M>(
+      this.#contracts,
+      method,
+      normalized.value,
+      operation,
+    );
+  }
+
+  #normalizeToolResult(
+    name: string,
+    result: Result<JsonValue, AnalysisError>,
+  ): Result<JsonValue, AnalysisError> {
+    if (
+      result.ok ||
+      !(result.error instanceof HopperRemoteError) ||
+      result.error.diagnosticType !== "capability_unavailable"
+    )
+      return result;
+    const source = result.error;
+    const failure = new AnalysisCapabilityUnavailableError(
+      "hopper",
+      name,
+      source.safeMessage,
+      analysisClientFailureContext(source, "hopper", name),
+    );
+    return err(withInheritedCleanupOwnership(failure, source));
+  }
+
+  close(
+    options: HopperClientCloseOptions = {},
+  ): Promise<Result<null, AnalysisError>> {
+    return this.#startup.close(async () => {
+      await confirmExternalApplicationExit(this.#resources, this.#socket, () =>
+        this.#releaseTransport(),
+      );
+      await this.#reconnectForCleanup();
+      const closed = await this.#cleanup(options);
+      if (closed.ok) this.#startupFailureResult = undefined;
+      return closed;
+    });
+  }
+
+  /**
+   * The ceilings this session admitted at start, for its cleanup requests
+   * (reauthentication and shutdown): a setting refused after startup must not
+   * block the cleanup that releases Hopper's document and files.
+   */
+  #cleanupLimits(): { readonly limits?: HopperSessionLimits } {
+    return this.#sessionLimits === undefined
+      ? {}
+      : { limits: this.#sessionLimits };
+  }
+
+  async #reconnectForCleanup(): Promise<void> {
+    if (this.#socket?.destroyed === true) this.#releaseTransport();
+    const root = this.#resources.runtimeRoot;
+    const runId = this.#runId;
+    if (
+      this.#socket !== undefined ||
+      root === undefined ||
+      runId === undefined ||
+      this.#token === undefined ||
+      this.#resources.shutdownConfirmed ||
+      this.#resources.launch?.providerLifetime !== "external-application"
+    )
+      return;
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(OwnerCancellation.deadlineElapsed),
+      HOPPER_SHUTDOWN_TIMEOUT_MS,
+    );
+    this.#closing = true;
+    try {
+      const socketPath = join(root.path, "bridge.sock");
+      let connected = await connectHopperSocketOnce(
+        socketPath,
+        controller.signal,
+      );
+      while (!connected.ok) {
+        const cause = connected.error.cause;
+        if (!(
+          cause instanceof Error &&
+          "code" in cause &&
+          (cause.code === "ENOENT" || cause.code === "ECONNREFUSED")
+        ))
+          return;
+        if ((await waitForAbortableDelay(50, controller.signal)) === "aborted")
+          return;
+        connected = await connectHopperSocketOnce(
+          socketPath,
+          controller.signal,
+        );
+      }
+      this.#attachSocket(connected.value);
+      const health = await this.#request(
+        "health",
+        {},
+        {
+          signal: controller.signal,
+          timeoutMs: HOPPER_SHUTDOWN_TIMEOUT_MS,
+          ...this.#cleanupLimits(),
+        },
+      );
+      if (
+        health.ok &&
+        (await this.#authenticateServerInfo(health.value, runId)).ok
+      )
+        return;
+      this.#releaseTransport();
+    } finally {
+      this.#closing = false;
+      clearTimeout(timer);
+    }
+  }
+
+  async #cleanup(
+    options: HopperClientCloseOptions = {},
+  ): Promise<Result<null, AnalysisError>> {
+    this.#closing = true;
+    try {
+      const closed = await cleanupHopperSession({
+        socket: this.#socket,
+        resources: this.#resources,
+        activeRequest: this.#requests.activity(),
+        progress: options.progress,
+        logger: this.#logger,
+        onDiagnostic: this.#options.onDiagnostic,
+        request: (method) =>
+          this.#request(
+            method,
+            {},
+            {
+              timeoutMs: HOPPER_SHUTDOWN_TIMEOUT_MS,
+              ...this.#cleanupLimits(),
+            },
+          ),
+        retainDocument: options.retainDocument === true,
+        releaseTransport: () => this.#releaseTransport(),
+      });
+      const launcherClosed = await this.#options.launcher
+        .cleanup?.()
+        .catch((cause: unknown) =>
+          err(
+            new ProviderCleanupError(
+              "hopper",
+              ["hopper-launcher"],
+              {
+                reason: errorMessage(cause),
+              },
+              { cause },
+            ),
+          ),
+        );
+      this.#sessionCleanup.observe(closed);
+      this.#launcherCleanup.observe(launcherClosed);
+      if (launcherClosed === undefined || launcherClosed.ok) return closed;
+      return closed.ok
+        ? launcherClosed
+        : err(
+            analysisErrorWithCloseRejections(
+              closed.error,
+              launcherClosed.error,
+            ),
+          );
+    } finally {
+      if (this.#socket?.destroyed === true) this.#detachSocket();
+
+      if (this.#resources.runtimeRoot === undefined) {
+        this.#token = undefined;
+        this.#runId = undefined;
+      }
+      if (this.#socket === undefined) this.#responses.reset();
+      if (this.#resources.processSupervisor === undefined) {
+        this.#launcherExitCode = undefined;
+        this.#launcherFailureDiagnostic = undefined;
+      }
+      this.#closing = false;
+    }
+  }
+
+  async #connect(
+    socketPath: string,
+    deadline: ProviderStartupDeadline,
+  ): Promise<Result<undefined, HopperError>> {
+    while (deadline.remainingMs() > 0) {
+      const observedExit =
+        this.#startupOutcome?.kind === "launcher-exit"
+          ? this.#startupOutcome
+          : this.#startupOutcome?.kind === "interrupted"
+            ? undefined
+            : this.#observedLauncherExit();
+      // A launcher exit the owned process already holds is a physical startup
+      // failure; a cancellation that arrives afterwards must not replace it.
+      if (isAborted(deadline.signal) && observedExit === undefined)
+        return err(
+          this.#startupOutcome?.kind === "interrupted"
+            ? await this.#startupInterruption(deadline)
+            : await this.#interruptionFailure(deadline),
+        );
+      if (this.#closing) return err(new HopperProcessError(null));
+      if (observedExit !== undefined)
+        return err(
+          await this.#launcherStartupFailure(
+            observedExit.ownsProviderLifetime,
+            observedExit.exitCode,
+            deadline,
+          ),
+        );
+      try {
+        await access(socketPath);
+      } catch (cause: unknown) {
+        void cause;
+        if ((await deadline.wait(50)) === "aborted")
+          return err(await this.#interruptionFailure(deadline));
+        continue;
+      }
+      const attempt = await connectHopperSocketOnce(
+        socketPath,
+        deadline.signal,
+      );
+      if (attempt.ok) {
+        this.#attachSocket(attempt.value);
+        return ok(undefined);
+      }
+      if ((await deadline.wait(50)) === "aborted")
+        return err(await this.#interruptionFailure(deadline));
+    }
+    return err(await this.#interruptionFailure(deadline));
+  }
+
+  #observedLauncherExit():
+    | {
+        readonly exitCode: number | null;
+        readonly ownsProviderLifetime: boolean;
+      }
+    | undefined {
+    const launch = this.#resources.launch;
+    if (launch === undefined) return undefined;
+    const exit = this.#resources.processSupervisor?.observedExit();
+    if (exit === undefined) return undefined;
+    const exitCode = exit.code;
+    const ownsProviderLifetime = launch.providerLifetime === "launcher-process";
+    return ownsProviderLifetime || exitCode === null || exitCode !== 0
+      ? { exitCode, ownsProviderLifetime }
+      : undefined;
+  }
+
+  async #interruptionFailure(
+    deadline: ProviderStartupDeadline,
+  ): Promise<HopperError> {
+    const observed =
+      this.#startupOutcome?.kind === "launcher-exit"
+        ? this.#startupOutcome
+        : this.#startupOutcome?.kind === "interrupted"
+          ? undefined
+          : this.#observedLauncherExit();
+    return observed === undefined
+      ? this.#startupInterruption(deadline)
+      : this.#launcherStartupFailure(
+          observed.ownsProviderLifetime,
+          observed.exitCode,
+          deadline,
+        );
+  }
+
+  async #startupInterruption(
+    deadline: ProviderStartupDeadline,
+  ): Promise<HopperCancelledError | HopperTimeoutError | HopperProtocolError> {
+    if (deadline.signal.reason === OwnerCancellation.startupOwnerClosed)
+      return new HopperProtocolError("Hopper session closed during startup");
+    if (deadline.interruption === "cancelled")
+      return hopperCancelledBySignal(deadline.signal);
+    return new HopperTimeoutError(
+      deadline.timeoutMs,
+      undefined,
+      undefined,
+      "not_started",
+      "launch",
+      this.#launcherOutcome(
+        (await this.#resources.processSupervisor?.waitForOutputClose(0)) ??
+          false,
+      ),
+      {
+        limit: analysisSettingLimit(
+          "hopper.startup_timeout_ms",
+          deadline.timeoutMs,
+          this.#options.readStartupTimeoutSource?.(),
+        ),
+      },
+    );
+  }
+
+  #launcherOutcome(outputClosed: boolean): HopperLauncherOutcome | undefined {
+    const snapshot = this.#resources.processSupervisor?.snapshot();
+    const token = this.#token;
+    if (snapshot === undefined) return undefined;
+    return {
+      exit_code: snapshot.exitCode ?? null,
+      signal: snapshot.signal ?? null,
+      stdout: {
+        text: redactExplicitOutput(
+          snapshot.stdout,
+          token === undefined ? [] : [token],
+          "[redacted transport credential]",
+        ),
+        bytes: snapshot.stdout.observedBytes,
+        retained_bytes: snapshot.stdout.bytes,
+      },
+      stderr: {
+        text: redactExplicitOutput(
+          snapshot.stderr,
+          token === undefined ? [] : [token],
+          "[redacted transport credential]",
+        ),
+        bytes: snapshot.stderr.observedBytes,
+        retained_bytes: snapshot.stderr.bytes,
+      },
+      output_closed: outputClosed,
+      diagnostic_truncated: snapshot.diagnosticTruncated === true,
+    };
+  }
+
+  async #launcherStartupFailure(
+    ownsProviderLifetime: boolean,
+    exitCode: number | null,
+    deadline: ProviderStartupDeadline,
+  ): Promise<HopperError> {
+    const process = this.#resources.processSupervisor;
+    const outputClosed =
+      (await process?.waitForOutputClose(
+        Math.min(1_000, deadline.remainingMs()),
+      )) ?? false;
+    const launcherFailure = this.#launcherOutcome(outputClosed);
+    if (ownsProviderLifetime)
+      return new HopperProcessError(exitCode, {
+        diagnostic: this.#launcherFailureDiagnostic,
+        providerState: "exited",
+        stage: "launch",
+        launcherFailure,
+      });
+    if (
+      this.#resources.launch?.authorizationDenialBeforeHandoff === true &&
+      nativeHopperLaunchWasDenied(launcherFailure)
+    ) {
+      this.#resources.shutdownConfirmed = true;
+      return new HopperStartError({
+        launchRejection: hopperAppleEventsAuthorizationRejection,
+        launcherFailure,
+      });
+    }
+    if (hopperLauncherReportedApplicationNotFound(launcherFailure)) {
+      if (this.#resources.launch?.nativeHelperVerified === true)
+        this.#resources.shutdownConfirmed = true;
+      return new HopperStartError({
+        userMessage:
+          "Hopper's launcher could not find Hopper because it relies on Spotlight. Enable Spotlight indexing for the volume that contains Hopper (for example: sudo mdutil -i on /System/Volumes/Data), wait for indexing to finish, then retry opening the target.",
+        launcherFailure,
+      });
+    }
+    return new HopperStartError({
+      userMessage:
+        "Hopper's launcher helper failed before bridge readiness. Review details.launcher and complete Hopper setup before retrying.",
+      ...(launcherFailure === undefined ? {} : { launcherFailure }),
+    });
+  }
+
+  async #request(
+    method: string,
+    params: JsonValue,
+    options: {
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+      readonly progress?: ProgressReporter;
+      readonly limits?: HopperSessionLimits;
+    },
+  ): Promise<Result<JsonValue, AnalysisError>> {
+    const id = this.#nextId++;
+    if (
+      this.#resources.launch?.providerLifetime === "launcher-process" &&
+      this.#launcherExitCode !== undefined
+    ) {
+      return this.#unavailableRequest(
+        new HopperProcessError(this.#launcherExitCode, {
+          diagnostic: this.#launcherFailureDiagnostic,
+          operation: method,
+          requestId: id,
+          providerState: "exited",
+          stage: hopperOperationStage(method),
+          launcherFailure: this.#launcherOutcome(
+            (await this.#resources.processSupervisor?.waitForOutputClose(0)) ??
+              false,
+          ),
+        }),
+      );
+    }
+    const socket = this.#socket;
+    const token = this.#token;
+    if (socket === undefined || socket.destroyed || token === undefined) {
+      return this.#unavailableRequest(
+        new HopperProcessError(null, {
+          operation: method,
+          requestId: id,
+          providerState: "unreachable",
+          stage: hopperOperationStage(method),
+        }),
+      );
+    }
+    if (isAborted(options.signal))
+      return err(hopperCancelledBySignal(options.signal));
+    const payloadValue = { id, token, method, params };
+    const requestLimit =
+      options.limits === undefined
+        ? admitBridgeRequestLimit(this.#options.bridgeMaxRequestBytes)
+        : ok(options.limits.requestLimit);
+    if (!requestLimit.ok) return requestLimit;
+    const replyLimit =
+      options.limits === undefined
+        ? admitBridgeReplyLimit(
+            this.#options.bridgeMaxReplyBytes ?? DEFAULT_BRIDGE_MAX_REPLY,
+          )
+        : ok(options.limits.replyLimit);
+    if (!replyLimit.ok) return replyLimit;
+    const measured = jsonValueByteLength(
+      payloadValue,
+      requestLimit.value.maximumBytes,
+    );
+    if (measured > requestLimit.value.maximumBytes)
+      return err(
+        bridgeRequestOversizeError(
+          method,
+          requestLimit.value,
+          { bytesAtLeast: measured },
+          "Hopper",
+        ),
+      );
+    const startedAt = performance.now();
+    const result = await this.#requests.run(id, method, params, {
+      requestLimit: requestLimit.value,
+      replyLimit: replyLimit.value,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.timeoutMs === undefined
+        ? {}
+        : { timeoutMs: options.timeoutMs }),
+      ...(options.progress !== undefined ? { progress: options.progress } : {}),
+    });
+    this.#retainRequestHealth(result, id, method);
+    this.#logger[result.ok ? "debug" : "warn"](
+      {
+        method,
+        durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
+        status: result.ok ? "ok" : "error",
+        ...(result.ok ? {} : { errorTag: result.error._tag }),
+      },
+      "Hopper bridge request completed",
+    );
+    return result;
+  }
+
+  get #socket(): Socket | undefined {
+    return this.#transport?.socket;
+  }
+
+  #attachSocket(socket: Socket): void {
+    this.#responses.reset();
+    this.#transport = attachLocalSocket(socket, {
+      reader: this.#responses,
+      error: this.#onSocketError,
+      close: this.#onSocketClose,
+    });
+  }
+
+  #acceptBridgeMessage(message: HopperBridgeMessage): boolean {
+    if (!("event" in message))
+      return this.#requests.accept(message.id, responseResult(message));
+    if (!this.#requests.acceptEvent(message)) return false;
+    this.#emitBridgeDiagnostic(message);
+    return true;
+  }
+
+  #emitBridgeDiagnostic(message: HopperBridgeEvent): void {
+    if (message.event.type !== "diagnostic") return;
+    try {
+      this.#options.onDiagnostic?.({
+        type: "bridge-diagnostic",
+        request_id: message.id,
+        code: message.event.error.code,
+        category: message.event.error.type,
+        message: message.event.error.message,
+      });
+    } catch (cause: unknown) {
+      // best-effort cleanup: diagnostic consumers must not break the client.
+      void cause;
+      this.#logger.warn(
+        { requestId: message.id },
+        "Hopper bridge diagnostic consumer rejected an event",
+      );
+    }
+  }
+
+  #detachSocket(): void {
+    this.#transport?.detach();
+    this.#transport = undefined;
+  }
+
+  #releaseTransport(): void {
+    const socket = this.#socket;
+    this.#detachSocket();
+    this.#failAll(new HopperProcessError(null));
+    socket?.destroy();
+    this.#responses.reset();
+  }
+
+  #attachLauncher(launch: BridgeLaunch): void {
+    this.#resources.processSupervisor = new ProviderProcessSupervisor(launch, {
+      maxDiagnosticBytes: HOPPER_PROCESS_DIAGNOSTIC_BYTES,
+      onDiagnostic: (event) => this.#onLauncherDiagnostic(launch, event),
+    });
+  }
+
+  #onLauncherDiagnostic(
+    launch: BridgeLaunch,
+    event: ProviderProcessDiagnostic,
+  ): void {
+    if (event.type === "output" && event.stream === "stderr") {
+      this.#options.onDiagnostic?.({
+        type: "launcher-stderr",
+        bytes: event.bytes,
+      });
+      return;
+    }
+    if (event.type === "error") {
+      this.#logger.warn(
+        { message: event.message },
+        "Hopper launcher process emitted an error",
+      );
+      return;
+    }
+    if (event.type !== "exit") return;
+    this.#launcherExitCode = event.code;
+    this.#launcherFailureDiagnostic = hopperLauncherFailureDiagnostic(event);
+    if (
+      this.#startupSignal !== undefined &&
+      this.#startupOutcome === undefined
+    ) {
+      const ownsProviderLifetime =
+        launch.providerLifetime === "launcher-process";
+      if (ownsProviderLifetime || event.code === null || event.code !== 0)
+        this.#startupOutcome = {
+          kind: "launcher-exit",
+          exitCode: event.code,
+          ownsProviderLifetime,
+        };
+    }
+    this.#options.onDiagnostic?.({
+      type: "launcher-exit",
+      code: event.code,
+    });
+    if (launch.providerLifetime === "launcher-process" && !this.#closing) {
+      this.#rememberExit(event.code);
+      this.#failAll(
+        new HopperProcessError(event.code, {
+          diagnostic: this.#launcherFailureDiagnostic,
+          providerState: "exited",
+          launcherFailure: this.#launcherOutcome(false),
+        }),
+      );
+    }
+  }
+
+  #abortReplyStream(failure: JsonLineBridgeFailure): void {
+    const reply = bridgeReplyFailure(
+      "Hopper",
+      failure,
+      this.#replyLimit.source,
+    );
+    this.#failAll(
+      reply.kind === "reply_oversize"
+        ? reply.cause
+        : new HopperProtocolError(reply.message, { cause: reply.cause }),
+    );
+    this.#socket?.destroy();
+  }
+
+  #failAll(error: HopperRequestFailure): void {
+    this.#requests.failAll(error);
+  }
+
+  #unavailableRequest(
+    error: HopperProcessError,
+  ): Result<JsonValue, HopperProcessError> {
+    this.#rememberProcessFailure(
+      error,
+      error.requestId === undefined || error.operation === undefined
+        ? []
+        : [{ requestId: error.requestId, operation: error.operation }],
+    );
+    return err(error);
+  }
+
+  #retainRequestHealth(
+    result: Result<JsonValue, AnalysisError>,
+    requestId: number,
+    operation: string,
+  ): void {
+    if (this.#closing) return;
+    if (result.ok) return;
+    if (!(result.error instanceof HopperProcessError)) return;
+    this.#rememberProcessFailure(result.error, [
+      {
+        requestId: result.error.requestId ?? requestId,
+        operation: result.error.operation ?? operation,
+      },
+    ]);
+  }
+
+  #rememberExit(code: number | null): void {
+    if (this.#closing) return;
+    const previous = this.#operationFailure;
+    this.#operationFailure = {
+      state: "exited",
+      exitCode: code ?? previous?.exitCode ?? null,
+      startupFailure:
+        hopperStartupFailure(code) !== undefined ||
+        previous?.startupFailure === true,
+      requests: previous?.requests ?? [],
+    };
+  }
+
+  #rememberProcessFailure(
+    error: HopperProcessError,
+    requests: readonly FailedProviderRequest[],
+  ): void {
+    if (this.#closing) return;
+    const previous = this.#operationFailure;
+    const state = processFailureState(error);
+    const startupFailure =
+      error.stage === "launch" ||
+      error.failureCode !== undefined ||
+      previous?.startupFailure === true;
+    const merged = mergeFailedRequests(previous?.requests ?? [], requests);
+    if (
+      previous !== undefined &&
+      PROCESS_FAILURE_RANK[previous.state] > PROCESS_FAILURE_RANK[state]
+    ) {
+      this.#operationFailure = {
+        ...previous,
+        startupFailure,
+        requests: merged,
+      };
+      return;
+    }
+    this.#operationFailure = {
+      state,
+      exitCode:
+        state === "exited"
+          ? (error.exitCode ?? previous?.exitCode ?? null)
+          : null,
+      startupFailure,
+      requests: merged,
+    };
+  }
+}
+
+interface FailedProviderRequest {
+  readonly requestId: number;
+  readonly operation: string;
+}
+
+interface OperationFailureRecord {
+  readonly state: "exited" | "unreachable" | "unknown" | "not_started";
+  readonly exitCode: number | null;
+  readonly startupFailure: boolean;
+  readonly requests: readonly FailedProviderRequest[];
+}
+
+const PROCESS_FAILURE_RANK = {
+  not_started: 0,
+  unknown: 0,
+  unreachable: 1,
+  exited: 2,
+} as const;
+
+const processFailureState = (
+  error: HopperProcessError,
+): OperationFailureRecord["state"] =>
+  error.providerState === "exited" || error.exitCode !== null
+    ? "exited"
+    : error.providerState;
+
+const mergeFailedRequests = (
+  current: readonly FailedProviderRequest[],
+  added: readonly FailedProviderRequest[],
+): readonly FailedProviderRequest[] => {
+  const byId = new Map<number, FailedProviderRequest>();
+  for (const request of [...current, ...added])
+    byId.set(request.requestId, request);
+  return [...byId.values()].sort(
+    (left, right) => left.requestId - right.requestId,
+  );
+};
